@@ -1,13 +1,22 @@
+"""Batch-level statistics from the per-file processed CSVs and quality reports.
+
+Statistics are computed over the task window only (see processing/task_events.py),
+not the whole recording. Each row carries TaskWindow / TaskStartBasis /
+TaskStartSample / TaskEndSample / TaskSeconds so every window can be checked.
+
+
+"""
+
 from __future__ import annotations
 
 import logging
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
+from processing.task_events import determine_task_type, events_from_csv, get_events, task_window
 from read.channel_config import CH_REGION_MAP, CH_REGION_MAP_COMBINED, CHANNEL_TO_REGION
 from channel_quality.exclusion import (
     DEFAULT_SQI_THRESHOLD,
@@ -20,19 +29,31 @@ logger = logging.getLogger(__name__)
 
 OXY = "_oxy"
 DEOXY = "_deoxy"
+FS_HZ = 50.0  # same fixed value as process_file.py
+
+# Every per-file stat column ends in one of these. The sheet writer keeps columns
+# by suffix, so a new statistic has to be listed here or it silently disappears.
+_STAT_SUFFIXES = ("Mean", "Range", "SD", "CV (%)")
+_TASK_META_COLS = ("TaskWindow", "TaskStartBasis", "TaskStartSample", "TaskEndSample", "TaskSeconds")
 
 _METRIC_COLS = ("SQI", "SCI", "PSP")
-# Older reports predate these columns; the cardiac sheets are skipped without them.
+
+# cardiac-band amplitude columns written next to SQI/SCI/PSP; older reports lack them
 _CARDIAC_COLS = ("CardiacSD_WL1", "CardiacSD_WL2", "CardiacSD")
-# Gate 0 and the step-1 flag; neither excludes a channel on its own.
-_CHAIN_COLS = ("SciPass", "GateAFlagged")
+
+# gate 0 and the step 1 flag. They don't exclude anything themselves, they decide
+# whether the exclusion steps run. SciPspPass is what older reports called gate 0.
+_CHAIN_COLS = ("SciPass", "SciPspPass", "GateAFlagged")
+
+# the flags that can actually exclude a channel
 _GATE_COLS = ("Flatlined", "PartialDropout", "HardSQIDiscard", "CriterionExcluded")
+
 _DIAGNOSTIC_COLS = ("PartialDropoutFraction",)
 
-# Diagnostics for the cardiac sheets only; none of these affect exclusion.
+# these only affect the cardiac sheets, never exclusion
 _CARDIAC_SCI_THRESHOLDS = (0.50, 0.60, 0.70, 0.75, 0.80, 0.90)
-_CARDIAC_FLATLINE_RATIO = 0.05  # of the dataset median
-_CARDIAC_LOW_SD_RATIO = 0.20    # of the channel's own median
+_CARDIAC_FLATLINE_RATIO = 0.05  # vs dataset median
+_CARDIAC_LOW_SD_RATIO = 0.20    # vs the channel's own median
 
 _CH_TO_BASE_REGION = {ch: region.split("_", 1)[0] for ch, region in CHANNEL_TO_REGION.items()}
 
@@ -56,80 +77,70 @@ _QUALITY_ONLY_DIR = "channel_quality"
 _UNKNOWN = "Unknown"
 
 
-def _read_csv(path: Path) -> Optional[pd.DataFrame]:
-    try:
-        return pd.read_csv(path)
-    except (OSError, pd.errors.ParserError) as exc:
-        logger.warning(f"Failed to read {path}: {exc}")
-        return None
+def _spread_stats(series, label):
+    """Range, sample SD and CV (%) = SD / |mean| * 100. CV is NaN when the mean is exactly 0.
+
+    The signal is baseline-corrected so its mean sits near zero and CV blows up
+    on tiny shifts; SD and Range are the steadier numbers.
+    """
+    s = series.dropna()
+    if s.empty:
+        return {f"{label} Range": np.nan, f"{label} SD": np.nan, f"{label} CV (%)": np.nan}
+    mean, sd = s.mean(), s.std()
+    return {
+        f"{label} Range": s.max() - s.min(),
+        f"{label} SD": sd,
+        f"{label} CV (%)": abs(sd / mean) * 100 if mean != 0 else np.nan,
+    }
 
 
-def _is_fail(df: pd.DataFrame) -> pd.Series:
+def _task_stats(series, label):
+    half = len(series) // 2
+    return {
+        f"{label} Overall Mean": series.mean(),
+        f"{label} First Half Mean": series.iloc[:half].mean(),
+        f"{label} Second Half Mean": series.iloc[half:].mean(),
+        **_spread_stats(series, label),
+    }
+
+
+def _fail_mask(df):
     return df["Status"].astype(str).str.lower().eq("fail")
 
 
-def _sd_stats(sd: pd.Series, with_p95: bool = True) -> Dict[str, float]:
-    keys = ["CardiacSD_Median", "CardiacSD_P05"] + (["CardiacSD_P95"] if with_p95 else []) + ["CardiacSD_Min"]
-    if sd.empty:
-        return dict.fromkeys(keys, np.nan)
-    values = {
-        "CardiacSD_Median": sd.median(),
-        "CardiacSD_P05": sd.quantile(0.05),
-        "CardiacSD_P95": sd.quantile(0.95),
-        "CardiacSD_Min": sd.min(),
-    }
-    return {k: round(float(values[k]), 6) for k in keys}
-
-
-def _has_cardiac(df: pd.DataFrame) -> bool:
-    return not df.empty and "SCI" in df.columns and "CardiacSD" in df.columns
-
-
 class StatisticsCalculator:
-    def __init__(self, input_base_dir: str | Path | None = None):
+    def __init__(self, input_base_dir=None):
         self.input_base_dir = Path(input_base_dir) if input_base_dir else None
 
-    # ---- entry points ------------------------------------------------------
+    # ---- entry points ----
 
-    def collect_dual_pass_statistics(self, output_base_dir: str | Path) -> pd.DataFrame:
-        """One row per *_processed.csv under output_base_dir.
-
-        "Dual pass" is a leftover name; this collects whichever filtered and
-        unfiltered runs exist.
-        """
+    def collect_dual_pass_statistics(self, output_base_dir):
+        """One row per *_processed.csv under output_base_dir, filtered and unfiltered runs both."""
         filtered, unfiltered = self._find_processed_files(Path(output_base_dir))
         logger.info(f"Found {len(filtered)} filtered and {len(unfiltered)} unfiltered processed CSVs")
 
-        rows = [self._summarize_file(p, True) for p in filtered]
-        rows += [self._summarize_file(p, False) for p in unfiltered]
+        rows = [self._summarize_file(p, filtered=True) for p in filtered]
+        rows += [self._summarize_file(p, filtered=False) for p in unfiltered]
         rows = [r for r in rows if r]
+
         if not rows:
             logger.warning("No statistics generated")
             return pd.DataFrame()
         return pd.DataFrame(rows)
 
     def collect_quality_summary(
-        self,
-        output_base_dir: str | Path,
-        sqi_threshold: float = DEFAULT_SQI_THRESHOLD,
-        sci_threshold: float = DEFAULT_SCI_THRESHOLD,
-        psp_threshold: float = DEFAULT_PSP_THRESHOLD,
-        combined_sci_threshold: float = COMBINED_SCI_THRESHOLD,
-    ) -> Dict[str, pd.DataFrame]:
-        """Aggregate per-file quality reports into summary tables.
+        self, output_base_dir,
+        sqi_threshold=DEFAULT_SQI_THRESHOLD, sci_threshold=DEFAULT_SCI_THRESHOLD,
+        psp_threshold=DEFAULT_PSP_THRESHOLD, combined_sci_threshold=COMBINED_SCI_THRESHOLD,
+    ):
+        """Aggregate the per-file quality reports into summary tables.
 
-        Reports are read from with_<method>_filtering/, no_filtering/ or
-        channel_quality/; a recording found in several keeps the filtered one.
-
-        The thresholds only drive the cross-method comparison sheets. They do
-        not change which channels were excluded at processing time.
-
-        Keys: long, per_channel, per_subject, exclusion_comparison,
-        exclusion_by_condition, exclusion_by_region, plus, when the columns
-        exist, exclusion_by_gate, gate_a_funnel and the cardiac_sd_* sheets.
-        Cardiac amplitude uses the livelier wavelength (max of WL1/WL2), so a
-        channel only counts as dead when both are flat. cardiac_sd_by_channel is
-        the file to pass as --channel-median-cardiac-sd-file on the next run.
+        Reports come from with_<method>_filtering/, no_filtering/ or
+        channel_quality/; a recording found in more than one keeps the filtered
+        one. The thresholds only drive the cross-method comparison sheets, they
+        don't change which channels were excluded when the file was processed.
+        cardiac_sd_by_channel is the file to feed back in as
+        --channel-median-cardiac-sd-file to turn on the "own history" half of step 1.
         """
         root = Path(output_base_dir)
         reports = self._find_quality_reports(root)
@@ -137,9 +148,32 @@ class StatisticsCalculator:
             logger.warning(f"No quality reports found under {root}")
             return {}
 
-        long_df = self._build_long_frame(reports)
-        if long_df is None:
+        chunks = []
+        for path in reports:
+            df = self._read_quality_report(path)
+            if df is None:
+                continue
+            for k, v in self._extract_metadata(path).items():
+                df[k] = v
+            chunks.append(df)
+        if not chunks:
             return {}
+
+        long_df = pd.concat(chunks, ignore_index=True)
+        if "Channel" in long_df.columns:
+            long_df["Region"] = long_df["Channel"].map(_CH_TO_BASE_REGION).fillna(_UNKNOWN)
+
+        # judge cardiac amplitude on the livelier wavelength, so one healthy
+        # wavelength isn't enough to get a channel flagged
+        if {"CardiacSD_WL1", "CardiacSD_WL2"} <= set(long_df.columns):
+            long_df["CardiacSD"] = long_df[["CardiacSD_WL1", "CardiacSD_WL2"]].max(axis=1)
+
+        ordered = (
+            ["Subject", "Timepoint", "Condition", "Region", "SourceFile", "Channel"]
+            + list(_METRIC_COLS) + list(_CARDIAC_COLS) + list(_CHAIN_COLS) + list(_GATE_COLS)
+            + list(_DIAGNOSTIC_COLS) + ["Status", "Excluded", "Method", "Criterion"]
+        )
+        long_df = long_df[[c for c in ordered if c in long_df.columns]]
 
         thresholds = {
             "sqi_threshold": sqi_threshold,
@@ -149,57 +183,32 @@ class StatisticsCalculator:
         }
         result = {
             "long": long_df,
-            "per_channel": self._per_channel_quality_summary(long_df),
-            "per_subject": self._per_subject_quality_summary(long_df),
+            "per_channel": self._per_channel_summary(long_df),
+            "per_subject": self._per_subject_summary(long_df),
             "exclusion_comparison": self._exclusion_comparison(long_df, **thresholds),
             "exclusion_by_condition": self._exclusion_by_group(long_df, "Condition", thresholds),
             "exclusion_by_region": self._exclusion_by_group(long_df, "Region", thresholds),
         }
+
         if any(c in long_df.columns for c in _GATE_COLS):
             result["exclusion_by_gate"] = self._exclusion_by_gate(long_df)
         if any(c in long_df.columns for c in _CHAIN_COLS):
             result["gate_a_funnel"] = self._gate_a_funnel(long_df)
+
         if "CardiacSD" in long_df.columns:
             cardiac_thresholds = sorted(set(_CARDIAC_SCI_THRESHOLDS) | {sci_threshold})
             result.update({
-                "cardiac_sd_by_threshold": self._cardiac_sd_by_sci_threshold(long_df, cardiac_thresholds),
-                "cardiac_sd_by_channel": self._cardiac_sd_by_channel(long_df, sci_threshold),
-                "cardiac_sd_flagged": self._cardiac_sd_flagged(long_df, sci_threshold),
-                "cardiac_sd_by_retention_rule": self._cardiac_sd_by_retention_rule(
+                "cardiac_sd_by_threshold": self._cardiac_by_sci_threshold(long_df, cardiac_thresholds),
+                "cardiac_sd_by_channel": self._cardiac_by_channel(long_df, sci_threshold),
+                "cardiac_sd_flagged": self._cardiac_flagged(long_df, sci_threshold),
+                "cardiac_sd_by_retention_rule": self._cardiac_by_retention_rule(
                     long_df, sci_threshold, psp_threshold, combined_sci_threshold),
             })
         return result
 
-    def _build_long_frame(self, reports: List[Path]) -> Optional[pd.DataFrame]:
-        chunks = []
-        for path in reports:
-            df = self._read_quality_report(path)
-            if df is None:
-                continue
-            for key, value in self._extract_metadata(path).items():
-                df[key] = value
-            chunks.append(df)
-        if not chunks:
-            return None
+    # ---- writers ----
 
-        long_df = pd.concat(chunks, ignore_index=True)
-        if "Channel" in long_df.columns:
-            long_df["Region"] = long_df["Channel"].map(_CH_TO_BASE_REGION).fillna(_UNKNOWN)
-        if {"CardiacSD_WL1", "CardiacSD_WL2"}.issubset(long_df.columns):
-            long_df["CardiacSD"] = long_df[["CardiacSD_WL1", "CardiacSD_WL2"]].max(axis=1)
-
-        column_order = (
-            ["Subject", "Timepoint", "Condition", "Region", "SourceFile", "Channel"]
-            + list(_METRIC_COLS) + list(_CARDIAC_COLS) + list(_CHAIN_COLS) + list(_GATE_COLS)
-            + list(_DIAGNOSTIC_COLS) + ["Status", "Excluded", "Method", "Criterion"]
-        )
-        return long_df[[c for c in column_order if c in long_df.columns]]
-
-    # ---- writers -----------------------------------------------------------
-
-    def write_summary_sheets(
-        self, stats_df: pd.DataFrame, output_folder: str | Path, group_by: str = "Condition",
-    ) -> None:
+    def write_summary_sheets(self, stats_df, output_folder, group_by="Condition"):
         """group_by: "Condition" (summary_<condition>.csv), "Timepoint", or "both"."""
         if stats_df.empty:
             logger.warning("No statistics to write")
@@ -208,39 +217,39 @@ class StatisticsCalculator:
         out = Path(output_folder)
         out.mkdir(parents=True, exist_ok=True)
 
-        meta = [c for c in ("Subject", "Timepoint", "Condition", "Filtered", "SourceFile", "TotalSamples")
-                if c in stats_df.columns]
-        cols = meta + sorted(c for c in stats_df.columns if "Mean" in c)
+        meta = [c for c in ("Subject", "Timepoint", "Condition", "Filtered", "SourceFile", "TotalSamples",
+                            *_TASK_META_COLS) if c in stats_df.columns]
+        cols = meta + sorted(c for c in stats_df.columns if c.endswith(_STAT_SUFFIXES))
 
         stats_df[cols].to_csv(out / "all_subjects_statistics.csv", index=False)
+
         if "Filtered" in stats_df.columns:
             for value, name in (("Yes", "filtered_statistics.csv"), ("No", "unfiltered_statistics.csv")):
                 subset = stats_df[stats_df["Filtered"] == value]
                 if not subset.empty:
                     subset[cols].to_csv(out / name, index=False)
 
-        self._write_grouped_summaries(stats_df, out, cols, group_by)
+        self._write_grouped(stats_df, out, cols, group_by)
         logger.info(f"Wrote summary sheets to {out}")
 
-    @staticmethod
-    def _write_grouped_summaries(stats_df: pd.DataFrame, out: Path, cols: List[str], group_by: str) -> None:
-        """Condition -> summary_<cond>.csv, Timepoint -> summary_<tp>.csv, both -> summary_<tp>_<cond>.csv."""
+    def _write_grouped(self, stats_df, out, cols, group_by):
         mode = (group_by or "Condition").strip().lower()
         if mode not in {"condition", "timepoint", "both"}:
-            logger.warning(f"Unknown group_by={group_by!r}; using 'Condition'")
+            logger.warning(f"Unknown group_by={group_by!r}; falling back to 'Condition'")
             mode = "condition"
 
         keys = {"condition": ["Condition"], "timepoint": ["Timepoint"], "both": ["Timepoint", "Condition"]}[mode]
         missing = [k for k in keys if k not in stats_df.columns]
         if missing:
-            logger.warning(f"Can't group by {keys}: missing {missing}; skipping per-group sheets")
+            logger.warning(f"Cannot group by {keys}: missing column(s) {missing}; skipping per-group sheets")
             return
 
         for key, subset in stats_df.dropna(subset=keys).groupby(keys, dropna=True):
-            label = str(key) if len(keys) == 1 else "_".join(str(v) for v in key)
+            # pandas >= 2 hands back a tuple even for a one-column groupby
+            label = "_".join(str(v) for v in (key if isinstance(key, tuple) else (key,)))
             subset[cols].to_csv(out / f"summary_{label}.csv", index=False)
 
-    def write_quality_sheets(self, quality_summary: Dict[str, pd.DataFrame], output_folder: str | Path) -> None:
+    def write_quality_sheets(self, quality_summary, output_folder):
         if not quality_summary:
             return
         out = Path(output_folder)
@@ -250,191 +259,187 @@ class StatisticsCalculator:
                 continue
             path = out / _QUALITY_SHEET_FILENAMES.get(name, f"quality_{name}.csv")
             df.to_csv(path, index=False)
-            logger.info(f"Wrote {name} ({len(df)} rows) to {path}")
+            logger.info(f"Wrote {name} sheet ({len(df)} rows) to {path}")
 
-    # ---- file discovery ----------------------------------------------------
+    # ---- file discovery ----
 
     @staticmethod
-    def _find_processed_files(root: Path) -> Tuple[List[Path], List[Path]]:
+    def _find_processed_files(root):
         filtered, unfiltered = [], []
         for path in sorted(root.rglob("*_processed.csv")):
-            if any(_FILTERED_DIR_RE.match(part) for part in path.parts):
+            if any(_FILTERED_DIR_RE.match(p) for p in path.parts):
                 filtered.append(path)
             elif _UNFILTERED_DIR in path.parts:
                 unfiltered.append(path)
             else:
-                logger.warning(f"Can't classify {path} (no pipeline subdirectory); skipping")
+                logger.warning(f"Cannot classify {path} (no recognised pipeline subdirectory); skipping")
         return filtered, unfiltered
 
     @staticmethod
-    def _find_quality_reports(root: Path) -> List[Path]:
-        """One report per recording, keyed on recording directory + source stem.
-
-        When a recording has several, filtered beats quality-only beats unfiltered.
-        """
-        chosen: Dict[Tuple[str, str], Tuple[int, Path]] = {}
-        for path in sorted(root.rglob("*_quality_report.csv")):
-            if any(_FILTERED_DIR_RE.match(part) for part in path.parts):
+    def _find_quality_reports(root):
+        """One report per recording; filtered beats quality-only beats unfiltered."""
+        chosen = {}
+        for p in sorted(root.rglob("*_quality_report.csv")):
+            if any(_FILTERED_DIR_RE.match(part) for part in p.parts):
                 priority = 0
-            elif _QUALITY_ONLY_DIR in path.parts:
+            elif _QUALITY_ONLY_DIR in p.parts:
                 priority = 1
-            elif _UNFILTERED_DIR in path.parts:
+            elif _UNFILTERED_DIR in p.parts:
                 priority = 2
             else:
                 continue
-            key = (str(path.parent.parent), _FILENAME_SUFFIX_RE.sub("", path.name))
+            key = (str(p.parent.parent), _FILENAME_SUFFIX_RE.sub("", p.name))
             if key not in chosen or chosen[key][0] > priority:
-                chosen[key] = (priority, path)
-        return sorted(path for _, path in chosen.values())
+                chosen[key] = (priority, p)
+        return sorted(p for _, p in chosen.values())
 
-    # ---- per-file stats ----------------------------------------------------
+    # ---- per-file stats ----
 
-    def _summarize_file(self, path: Path, filtered: bool) -> Optional[Dict]:
-        df = _read_csv(path)
-        if df is None:
+    def _summarize_file(self, csv_path, filtered):
+        try:
+            df = pd.read_csv(csv_path)
+        except (OSError, pd.errors.ParserError) as e:
+            logger.error(f"Failed to read {csv_path}: {e}")
             return None
         if df.empty:
-            logger.warning(f"Empty CSV: {path}")
+            logger.warning(f"Empty CSV: {csv_path}")
             return None
 
-        meta = self._extract_metadata(path)
+        meta = self._extract_metadata(csv_path)
         meta["Filtered"] = "Yes" if filtered else "No"
         meta["TotalSamples"] = len(df)
 
-        half = len(df) // 2
-        return {**meta, **self._grand_stats(df, half), **self._region_stats(df, half)}
+        name = _FILENAME_SUFFIX_RE.sub("", csv_path.name)
+        ev = get_events(events_from_csv(df), len(df))
+        start, end, desc, basis = task_window(ev, determine_task_type(name), len(df), FS_HZ, name)
+        meta["TaskWindow"] = desc
+        meta["TaskStartBasis"] = basis
+        if start is None:
+            logger.warning(f"{csv_path.name}: {desc}; statistics left blank")
+            return meta
+        if basis != "marker":
+            logger.info(f"{csv_path.name}: task start not read from a marker ({desc})")
+        meta["TaskStartSample"], meta["TaskEndSample"] = start, end
+        meta["TaskSeconds"] = round((end - start) / FS_HZ, 2)
+
+        task_df = df.iloc[start:end]
+        return {**meta, **self._grand_stats(task_df), **self._region_stats(task_df)}
 
     @staticmethod
-    def _means(series: pd.Series, half: int, label: str) -> Dict[str, float]:
-        return {
-            f"{label} Overall Mean": series.mean(),
-            f"{label} First Half Mean": series.iloc[:half].mean(),
-            f"{label} Second Half Mean": series.iloc[half:].mean(),
-        }
-
-    @classmethod
-    def _grand_stats(cls, df: pd.DataFrame, half: int) -> Dict[str, float]:
-        # process_file.py no longer writes grand_oxy/grand_deoxy, so this is
-        # empty for its output; it still covers older processed CSVs.
-        stats: Dict[str, float] = {}
+    def _grand_stats(task):
+        out = {}
         for kind, col in (("Oxy", "grand_oxy"), ("Deoxy", "grand_deoxy")):
-            if col in df.columns:
-                stats.update(cls._means(df[col], half, f"Grand {kind}"))
-        return stats
-
-    @classmethod
-    def _region_stats(cls, df: pd.DataFrame, half: int) -> Dict[str, float]:
-        stats: Dict[str, float] = {}
-        for region in list(CH_REGION_MAP) + list(CH_REGION_MAP_COMBINED):
-            for kind, suffix in (("Oxy", OXY), ("Deoxy", DEOXY)):
-                if f"{region}{suffix}" in df.columns:
-                    stats.update(cls._means(df[f"{region}{suffix}"], half, f"{region} {kind}"))
-        return stats
-
-    # ---- quality-report aggregation ----------------------------------------
+            if col in task.columns:
+                out.update(_task_stats(task[col], f"Grand {kind}"))
+        return out
 
     @staticmethod
-    def _read_quality_report(path: Path) -> Optional[pd.DataFrame]:
-        df = _read_csv(path)
-        if df is None:
+    def _region_stats(task):
+        out = {}
+        for region in list(CH_REGION_MAP) + list(CH_REGION_MAP_COMBINED):
+            for kind, sfx in (("Oxy", OXY), ("Deoxy", DEOXY)):
+                if f"{region}{sfx}" in task.columns:
+                    out.update(_task_stats(task[f"{region}{sfx}"], f"{region} {kind}"))
+        return out
+
+    # ---- quality report aggregation ----
+
+    @staticmethod
+    def _read_quality_report(path):
+        try:
+            df = pd.read_csv(path)
+        except (OSError, pd.errors.ParserError) as e:
+            logger.warning(f"Failed to read quality report {path}: {e}")
             return None
         df["Channel"] = pd.to_numeric(df["Channel"], errors="coerce").astype("Int64")
         for col in (*_METRIC_COLS, *_CARDIAC_COLS, *_DIAGNOSTIC_COLS):
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-        # The SUMMARY row holds integer counts, which makes pandas read the
-        # boolean flag columns back as 1/0 rather than True/False.
         for col in (*_CHAIN_COLS, *_GATE_COLS):
             if col in df.columns:
-                df[col] = df[col].astype(str).str.lower().isin(("true", "1", "1.0"))
-        return df.dropna(subset=["Channel"])  # also drops the SUMMARY row
+                df[col] = df[col].astype(str).str.lower().eq("true")
+        return df.dropna(subset=["Channel"])
 
     @staticmethod
-    def _per_channel_quality_summary(long_df: pd.DataFrame) -> pd.DataFrame:
+    def _per_channel_summary(long_df):
         metrics = [c for c in _METRIC_COLS if c in long_df.columns]
         grouped = long_df.groupby("Channel")
         agg = grouped[metrics].agg(["mean", "median", "min", "max"])
-        agg.columns = [f"{metric}_{stat}" for metric, stat in agg.columns]
+        agg.columns = [f"{m}_{stat}" for m, stat in agg.columns]
         agg["n_observations"] = grouped.size()
+
         if "Status" in long_df.columns:
-            failed = long_df.assign(_fail=_is_fail(long_df)).groupby("Channel")["_fail"].mean()
-            agg["pct_failed_active_criterion"] = failed.mul(100).round(2)
+            pct = long_df.assign(_fail=_fail_mask(long_df)).groupby("Channel")["_fail"].mean().mul(100).round(2)
+            agg["pct_failed_active_criterion"] = pct
         return agg.reset_index()
 
     @staticmethod
-    def _per_subject_quality_summary(long_df: pd.DataFrame) -> pd.DataFrame:
+    def _per_subject_summary(long_df):
         metrics = [c for c in _METRIC_COLS if c in long_df.columns]
         grouped = long_df.groupby("Subject")
         agg = grouped[metrics].agg(["mean", "median"])
-        agg.columns = [f"{metric}_{stat}" for metric, stat in agg.columns]
+        agg.columns = [f"{m}_{stat}" for m, stat in agg.columns]
         agg["n_files"] = grouped["SourceFile"].nunique() if "SourceFile" in long_df.columns else grouped.size()
         agg["n_channel_observations"] = grouped.size()
+
         if "Status" in long_df.columns:
-            failed = long_df.assign(_fail=_is_fail(long_df)).groupby("Subject")["_fail"].sum()
+            failed = long_df.assign(_fail=_fail_mask(long_df)).groupby("Subject")["_fail"].sum()
             agg["n_failed_active_criterion"] = failed.astype(int)
             agg["pct_failed_active_criterion"] = (
-                agg["n_failed_active_criterion"] / agg["n_channel_observations"] * 100
-            ).round(2)
+                agg["n_failed_active_criterion"] / agg["n_channel_observations"] * 100).round(2)
         return agg.reset_index().sort_values("Subject")
 
     @staticmethod
-    def _exclusion_comparison(
-        long_df: pd.DataFrame, sqi_threshold: float, sci_threshold: float,
-        psp_threshold: float, combined_sci_threshold: float,
-    ) -> pd.DataFrame:
-        """Exclusion rate under each literature criterion, recomputed from the raw metrics.
-
-        Independent of what actually ran at processing time (that's
-        Status/Excluded; see exclusion_by_gate and gate_a_funnel). NaN counts as
-        a fail. Counts are (file, channel) observations.
-        """
+    def _exclusion_comparison(long_df, sqi_threshold, sci_threshold, psp_threshold, combined_sci_threshold):
+        """Exclusion rate per criterion, re-evaluated on the raw metrics whatever ran at
+        processing time (that's Status/Excluded). NaN counts as a fail."""
         if long_df.empty:
             return pd.DataFrame()
 
         n = len(long_df)
-        rows: List[Dict] = []
 
-        def add(method: str, description: str, fail: pd.Series) -> None:
+        def row(method, desc, fail):
             excluded = int(fail.sum())
-            rows.append({
-                "Method": method, "Criterion": description, "N_Channels": n,
-                "N_Excluded": excluded, "Pct_Excluded": round(100.0 * excluded / n, 2),
-            })
+            return {"Method": method, "Criterion": desc, "N_Channels": n, "N_Excluded": excluded,
+                    "Pct_Excluded": round(100.0 * excluded / n, 2) if n else 0.0}
 
+        rows = []
         if "SQI" in long_df.columns:
             sqi = long_df["SQI"]
-            add("SQI", f"SQI < {sqi_threshold}", (sqi < sqi_threshold) | sqi.isna())
+            rows.append(row("SQI", f"SQI < {sqi_threshold}", (sqi < sqi_threshold) | sqi.isna()))
         if "SCI" in long_df.columns:
             sci = long_df["SCI"]
-            add("SCI", f"SCI < {sci_threshold}", (sci < sci_threshold) | sci.isna())
+            rows.append(row("SCI", f"SCI < {sci_threshold}", (sci < sci_threshold) | sci.isna()))
         if "PSP" in long_df.columns:
             psp = long_df["PSP"]
-            add("PSP", f"PSP < {psp_threshold}", (psp < psp_threshold) | psp.isna())
+            rows.append(row("PSP", f"PSP < {psp_threshold}", (psp < psp_threshold) | psp.isna()))
         if "SCI" in long_df.columns and "PSP" in long_df.columns:
             sci, psp = long_df["SCI"], long_df["PSP"]
-            add("SCI+PSP", f"SCI < {combined_sci_threshold} OR PSP < {psp_threshold}",
-                (sci < combined_sci_threshold) | (psp < psp_threshold) | sci.isna() | psp.isna())
-
+            rows.append(row(
+                "SCI+PSP", f"SCI < {combined_sci_threshold} OR PSP < {psp_threshold}",
+                (sci < combined_sci_threshold) | (psp < psp_threshold) | sci.isna() | psp.isna(),
+            ))
         return pd.DataFrame(rows)
 
     @classmethod
-    def _exclusion_by_group(cls, long_df: pd.DataFrame, group_col: str, thresholds: Dict[str, float]) -> pd.DataFrame:
+    def _exclusion_by_group(cls, long_df, group_col, thresholds):
         if long_df.empty or group_col not in long_df.columns:
             return pd.DataFrame()
 
-        rows: List[Dict] = []
+        rows = []
         for value in sorted(long_df[group_col].dropna().unique()):
-            comparison = cls._exclusion_comparison(long_df[long_df[group_col] == value], **thresholds)
-            rows += [{group_col: value, **record} for record in comparison.to_dict("records")]
+            subset = long_df[long_df[group_col] == value]
+            if subset.empty:
+                continue
+            for _, r in cls._exclusion_comparison(subset, **thresholds).iterrows():
+                rows.append({group_col: value, **r.to_dict()})
         return pd.DataFrame(rows)
 
     @staticmethod
-    def _exclusion_by_gate(long_df: pd.DataFrame) -> pd.DataFrame:
-        """How many observations each exclusion flag caught, and how many only that flag caught.
+    def _exclusion_by_gate(long_df):
+        """Per gate: how many (file, channel) rows it caught, and how many no other gate caught.
 
-        The chain flags aren't independent (see the module docstring), and
-        N_Caught won't sum to the final fail count because a channel can trip
-        several gates.
+        A channel can trip several gates, so N_Caught doesn't sum to the final fail count.
         """
         n = len(long_df)
         if n == 0:
@@ -449,11 +454,11 @@ class StatisticsCalculator:
         present = [c for c in _GATE_COLS if c in long_df.columns]
         flags = {c: long_df[c].fillna(False) for c in present}
 
-        rows: List[Dict] = []
+        rows = []
         for col in present:
             caught = flags[col]
-            others = [flags[other] for other in present if other != col]
-            alone = (caught & ~pd.concat(others, axis=1).any(axis=1)) if others else caught
+            others = [flags[o] for o in present if o != col]
+            alone = caught & ~pd.concat(others, axis=1).any(axis=1) if others else caught
             rows.append({
                 "Gate": labels.get(col, col),
                 "N_Channels": n,
@@ -463,124 +468,112 @@ class StatisticsCalculator:
             })
 
         if "Status" in long_df.columns:
-            failed = int(_is_fail(long_df).sum())
-            rows.append({
-                "Gate": "Any (final Status == fail)", "N_Channels": n, "N_Caught": failed,
-                "Pct_Caught": round(100.0 * failed / n, 2), "N_Caught_By_This_Gate_Alone": np.nan,
-            })
+            fail = int(_fail_mask(long_df).sum())
+            rows.append({"Gate": "Any (final Status == fail)", "N_Channels": n, "N_Caught": fail,
+                         "Pct_Caught": round(100.0 * fail / n, 2), "N_Caught_By_This_Gate_Alone": np.nan})
         return pd.DataFrame(rows)
 
     @staticmethod
-    def _gate_a_funnel(long_df: pd.DataFrame) -> pd.DataFrame:
-        """Observations reaching each stage of the chain.
-
-        The place to look when tuning the SCI minimum or the flag ratios;
-        exclusion_by_gate can't show channels that never entered the chain.
-        """
+    def _gate_a_funnel(long_df):
+        """How many rows reach each stage of the gate chain, and how many flagged ones the chain excluded."""
         n = len(long_df)
         if n == 0:
             return pd.DataFrame()
 
-        def stage(label: str, count: int) -> Dict:
-            return {"Stage": label, "N": count, "Pct_Of_Total": round(100.0 * count / n, 2)}
-
         rows = [{"Stage": "Total channel observations", "N": n, "Pct_Of_Total": 100.0}]
-        if "SciPass" not in long_df.columns:
+
+        gate0 = next((c for c in ("SciPass", "SciPspPass") if c in long_df.columns), None)
+        if gate0 is None:
             return pd.DataFrame(rows)
-        rows.append(stage("Cleared gate 0 (SCI precondition)", int(long_df["SciPass"].fillna(False).sum())))
+        passed = long_df[gate0].fillna(False)
+        label = "SCI precondition" if gate0 == "SciPass" else "SCI/PSP precondition"
+        rows.append({"Stage": f"Cleared gate 0 ({label})",
+                     "N": int(passed.sum()), "Pct_Of_Total": round(100.0 * passed.sum() / n, 2)})
 
         if "GateAFlagged" not in long_df.columns:
             return pd.DataFrame(rows)
         flagged = long_df["GateAFlagged"].fillna(False)
-        n_flagged = int(flagged.sum())
-        rows.append(stage("Flagged by step 1 (weak vs. dataset/own history)", n_flagged))
+        rows.append({"Stage": "Flagged by step 1 (weak vs. dataset/own history)",
+                     "N": int(flagged.sum()), "Pct_Of_Total": round(100.0 * flagged.sum() / n, 2)})
 
         chain = [c for c in ("Flatlined", "PartialDropout", "HardSQIDiscard") if c in long_df.columns]
         if chain and flagged.any():
             via_chain = pd.concat([long_df[c].fillna(False) for c in chain], axis=1).any(axis=1)
+            n_flagged = int(flagged.sum())
             n_excluded = int((flagged & via_chain).sum())
-            rows.append(stage("  -> excluded by the chain (steps 2-4)", n_excluded))
-            rows.append(stage("  -> kept despite the flag", n_flagged - n_excluded))
+            rows.append({"Stage": "  -> excluded by the chain (steps 2-4)",
+                         "N": n_excluded, "Pct_Of_Total": round(100.0 * n_excluded / n, 2)})
+            rows.append({"Stage": "  -> kept despite the flag",
+                         "N": n_flagged - n_excluded, "Pct_Of_Total": round(100.0 * (n_flagged - n_excluded) / n, 2)})
         return pd.DataFrame(rows)
 
-    # ---- cardiac-band amplitude (SD) diagnostics ---------------------------
+    # ---- cardiac-band amplitude sheets ----
 
     @staticmethod
-    def _cardiac_sd_by_sci_threshold(long_df: pd.DataFrame, thresholds) -> pd.DataFrame:
-        """CardiacSD distribution among channels kept at each SCI cutoff.
-
-        Tightening the cutoff drops the dead and flat channels, so the low
-        percentiles climb; that's the retention/quality tradeoff.
-        """
-        if not _has_cardiac(long_df):
+    def _cardiac_by_sci_threshold(long_df, thresholds):
+        """CardiacSD among channels kept at each SCI cutoff; low-end percentiles climb as it tightens."""
+        if long_df.empty or "SCI" not in long_df.columns or "CardiacSD" not in long_df.columns:
             return pd.DataFrame()
         valid = long_df.dropna(subset=["SCI"])
         total = len(valid)
-
         rows = []
-        for threshold in sorted({float(t) for t in thresholds}):
-            kept = valid[valid["SCI"] > threshold]
+        for thr in sorted({float(t) for t in thresholds}):
+            keep = valid[valid["SCI"] > thr]
+            sd = keep["CardiacSD"].dropna()
             rows.append({
-                "SCI_Threshold": threshold,
-                "N_Channels": total,
-                "N_Retained": len(kept),
-                "Pct_Retained": round(100.0 * len(kept) / total, 2) if total else np.nan,
-                "N_Discarded": total - len(kept),
-                **_sd_stats(kept["CardiacSD"].dropna()),
+                "SCI_Threshold": thr, "N_Channels": total, "N_Retained": len(keep),
+                "Pct_Retained": round(100.0 * len(keep) / total, 2) if total else np.nan,
+                "N_Discarded": total - len(keep),
+                "CardiacSD_Median": round(float(sd.median()), 6) if len(sd) else np.nan,
+                "CardiacSD_P05": round(float(sd.quantile(0.05)), 6) if len(sd) else np.nan,
+                "CardiacSD_P95": round(float(sd.quantile(0.95)), 6) if len(sd) else np.nan,
+                "CardiacSD_Min": round(float(sd.min()), 6) if len(sd) else np.nan,
             })
         return pd.DataFrame(rows)
 
     @staticmethod
-    def _cardiac_sd_by_channel(long_df: pd.DataFrame, sci_threshold: float) -> pd.DataFrame:
-        """Per-channel cardiac amplitude among SCI > threshold observations, weakest first.
+    def _cardiac_by_channel(long_df, sci_threshold):
+        """Per-channel CardiacSD among SCI > threshold rows, low to high, as a pct of the dataset median.
 
-        Shows channels that couple well enough to pass SCI but are too flat to
-        carry signal. Channel + CardiacSD_Median is exactly Gate A's per-channel
-        baseline, so this sheet can be fed straight to --channel-median-cardiac-sd-file.
+        Channel / CardiacSD_Median are exactly the per-channel baseline step 1
+        wants, so this file can go straight back in as --channel-median-cardiac-sd-file.
         """
-        if not _has_cardiac(long_df):
+        if long_df.empty or "SCI" not in long_df.columns or "CardiacSD" not in long_df.columns:
             return pd.DataFrame()
-        coupled = long_df.dropna(subset=["SCI", "CardiacSD"])
-        coupled = coupled[coupled["SCI"] > sci_threshold]
-        if coupled.empty:
+        r = long_df.dropna(subset=["SCI", "CardiacSD"])
+        r = r[r["SCI"] > sci_threshold]
+        if r.empty:
             return pd.DataFrame()
-
-        out = coupled.groupby("Channel")["CardiacSD"].agg(
+        out = r.groupby("Channel")["CardiacSD"].agg(
             N="size", CardiacSD_Median="median",
             CardiacSD_P05=lambda s: s.quantile(0.05), CardiacSD_Min="min",
         ).reset_index()
-        dataset_median = float(coupled["CardiacSD"].median())
+        dataset_median = float(r["CardiacSD"].median())
         out["Pct_Of_Dataset_Median"] = (
-            (out["CardiacSD_Median"] / dataset_median * 100).round(1) if dataset_median else np.nan
-        )
+            (out["CardiacSD_Median"] / dataset_median * 100).round(1) if dataset_median else np.nan)
         return out.sort_values("CardiacSD_Median").reset_index(drop=True)
 
     @staticmethod
-    def _cardiac_sd_flagged(
-        long_df: pd.DataFrame, sci_threshold: float,
-        flatline_ratio: float = _CARDIAC_FLATLINE_RATIO, low_sd_ratio: float = _CARDIAC_LOW_SD_RATIO,
-    ) -> pd.DataFrame:
-        """SCI > threshold observations with dead or weak cardiac SD.
+    def _cardiac_flagged(long_df, sci_threshold, flatline_ratio=_CARDIAC_FLATLINE_RATIO,
+                         low_sd_ratio=_CARDIAC_LOW_SD_RATIO):
+        """SCI > threshold rows with dead or weak cardiac SD.
 
-        flat_line and weak_for_channel are this sheet's own diagnostics,
-        evaluated on every SCI-passing row whether or not the pipeline flagged
-        it. The Excluded_By_* columns show whether the real gates fired, so a
-        row flagged here that tripped none of them is the borderline case: odd
-        on this diagnostic, never caught by what actually removes channels.
+        flat_line / weak_for_channel are this sheet's own checks and never exclude
+        anything; the Excluded_By_* columns show whether the pipeline's real gates
+        fired. A row flagged here but False on every real gate is the "channel 13"
+        pattern: borderline without ever tripping a gate.
         """
-        if not _has_cardiac(long_df):
+        if long_df.empty or "SCI" not in long_df.columns or "CardiacSD" not in long_df.columns:
             return pd.DataFrame()
         kept = long_df.dropna(subset=["SCI", "CardiacSD"])
         kept = kept[kept["SCI"] > sci_threshold].copy()
         if kept.empty:
             return pd.DataFrame()
-
         dataset_median = float(kept["CardiacSD"].median())
         kept["Channel_Median_SD"] = kept.groupby("Channel")["CardiacSD"].transform("median")
         kept["Dataset_Median_SD"] = dataset_median
         kept["flat_line"] = kept["CardiacSD"] < flatline_ratio * dataset_median
         kept["weak_for_channel"] = kept["CardiacSD"] < low_sd_ratio * kept["Channel_Median_SD"]
-
         flagged = kept[kept["flat_line"] | kept["weak_for_channel"]].rename(columns={
             "GateAFlagged": "Flagged_By_Step1",
             "Flatlined": "Excluded_By_Flatline_Gate",
@@ -588,106 +581,99 @@ class StatisticsCalculator:
             "HardSQIDiscard": "Excluded_By_HardSQI_Gate",
             "CriterionExcluded": "Excluded_By_Active_Criterion",
         })
-        output_cols = [c for c in (
+        cols = [c for c in (
             "Subject", "Timepoint", "Condition", "Region", "SourceFile", "Channel",
             "SCI", "PSP", "SQI", "CardiacSD", "CardiacSD_WL1", "CardiacSD_WL2",
             "Channel_Median_SD", "Dataset_Median_SD", "flat_line", "weak_for_channel",
             "Flagged_By_Step1", "Excluded_By_Flatline_Gate", "Excluded_By_PartialDropout_Gate",
             "Excluded_By_HardSQI_Gate", "Excluded_By_Active_Criterion", "Status", "Excluded",
         ) if c in flagged.columns]
-        return flagged[output_cols].sort_values("CardiacSD").reset_index(drop=True)
+        return flagged[cols].sort_values("CardiacSD").reset_index(drop=True)
 
     @staticmethod
-    def _cardiac_sd_by_retention_rule(
-        long_df: pd.DataFrame, sci_threshold: float, psp_threshold: float,
-        combined_sci_threshold: float, flatline_ratio: float = _CARDIAC_FLATLINE_RATIO,
-    ) -> pd.DataFrame:
-        """Does adding PSP to an SCI-only cutoff remove the flat channels it leaves in?
+    def _cardiac_by_retention_rule(long_df, sci_threshold, psp_threshold, combined_sci_threshold,
+                                   flatline_ratio=_CARDIAC_FLATLINE_RATIO):
+        """Does adding PSP to an SCI cutoff drop the flat channels SCI alone keeps?
 
-        Each row is a candidate retention rule; N_Flatline counts retained
-        channels with almost no cardiac pulsation (CardiacSD below
-        flatline_ratio x the dataset median). NaN metrics count as not
-        retained. The last row is the full pipeline outcome (chain plus active
-        criterion), not the criterion alone.
+        N_Flatline counts kept rows with CardiacSD under flatline_ratio * dataset
+        median. NaN metrics count as not retained. The last row uses Status, the
+        full pipeline outcome (chain plus active criterion).
         """
-        if not _has_cardiac(long_df):
+        if long_df.empty or "SCI" not in long_df.columns or "CardiacSD" not in long_df.columns:
             return pd.DataFrame()
-        valid = long_df.dropna(subset=["SCI", "CardiacSD"])
-        if valid.empty:
+        v = long_df.dropna(subset=["SCI", "CardiacSD"]).copy()
+        if v.empty:
             return pd.DataFrame()
+        total = len(v)
+        flat_cut = flatline_ratio * float(v["CardiacSD"].median())
 
-        total = len(valid)
-        flat_cutoff = flatline_ratio * float(valid["CardiacSD"].median())
-
-        def summarize(rule: str, description: str, retained: pd.Series) -> Dict:
-            kept = valid[retained]
-            sd = kept["CardiacSD"]
+        def summarise(rule, desc, mask):
+            ret = v[mask]
+            sd = ret["CardiacSD"]
             return {
-                "Rule": rule, "Criterion": description, "N_Total": total, "N_Retained": len(kept),
-                "Pct_Retained": round(100.0 * len(kept) / total, 2),
-                "N_Flatline": int((sd < flat_cutoff).sum()),
-                **_sd_stats(sd, with_p95=False),
+                "Rule": rule, "Criterion": desc, "N_Total": total, "N_Retained": len(ret),
+                "Pct_Retained": round(100.0 * len(ret) / total, 2) if total else np.nan,
+                "N_Flatline": int((sd < flat_cut).sum()),
+                "CardiacSD_Median": round(float(sd.median()), 6) if len(sd) else np.nan,
+                "CardiacSD_P05": round(float(sd.quantile(0.05)), 6) if len(sd) else np.nan,
+                "CardiacSD_Min": round(float(sd.min()), 6) if len(sd) else np.nan,
             }
 
-        rows = [summarize("SCI", f"SCI >= {sci_threshold}", valid["SCI"] >= sci_threshold)]
-        if "PSP" in valid.columns:
-            rows.append(summarize("PSP", f"PSP >= {psp_threshold}", valid["PSP"] >= psp_threshold))
-            rows.append(summarize(
+        rows = [summarise("SCI", f"SCI >= {sci_threshold}", v["SCI"] >= sci_threshold)]
+        if "PSP" in v.columns:
+            rows.append(summarise("PSP", f"PSP >= {psp_threshold}", v["PSP"] >= psp_threshold))
+            rows.append(summarise(
                 "SCI+PSP", f"SCI >= {combined_sci_threshold} AND PSP >= {psp_threshold}",
-                (valid["SCI"] >= combined_sci_threshold) & (valid["PSP"] >= psp_threshold),
+                (v["SCI"] >= combined_sci_threshold) & (v["PSP"] >= psp_threshold),
             ))
-        if "Status" in valid.columns:
-            rows.append(summarize(
-                "Full pipeline", "Status == pass (as processed)",
-                valid["Status"].astype(str).str.lower().eq("pass"),
-            ))
+        if "Status" in v.columns:
+            rows.append(summarise("Full pipeline", "Status == pass (as processed)",
+                                  v["Status"].astype(str).str.lower().eq("pass")))
         return pd.DataFrame(rows)
 
-    # ---- metadata from paths -----------------------------------------------
+    # ---- metadata from the path ----
 
-    def _extract_metadata(self, path: Path) -> Dict[str, str]:
+    def _extract_metadata(self, path):
         return {
-            "Subject": self._subject(path),
-            "Timepoint": self._visit(path),
-            "Condition": self._condition(path.name),
-            "SourceFile": path.name,
+            "Subject": self._subject(path), "Timepoint": self._visit(path),
+            "Condition": self._condition(path.name), "SourceFile": path.name,
         }
 
     @staticmethod
-    def _subject(path: Path) -> str:
-        match = re.search(r"AUT_\d{3}", str(path))
-        return match.group(0) if match else _UNKNOWN
+    def _subject(path):
+        m = re.search(r"AUT_\d{3}", str(path))
+        return m.group(0) if m else _UNKNOWN
 
     @staticmethod
-    def _visit(path: Path) -> str:
-        """V<digits> anywhere in the path, ignoring letter-adjacent hits like WL1 or MOVE."""
-        match = re.search(r"(?<![A-Za-z])V(\d+)(?![A-Za-z])", str(path))
-        if match:
-            return f"V{match.group(1)}"
-        logger.warning(f"No timepoint in {path.name!r}; using {_UNKNOWN!r}")
+    def _visit(path):
+        # V<digits> anywhere in the path, but not glued to letters (WL1, MOVE)
+        m = re.search(r"(?<![A-Za-z])V(\d+)(?![A-Za-z])", str(path))
+        if m:
+            return f"V{m.group(1)}"
+        logger.warning(f"Could not extract Timepoint from {path.name!r}; using {_UNKNOWN!r}")
         return _UNKNOWN
 
     @staticmethod
-    def _condition(filename: str) -> str:
-        name = _FILENAME_SUFFIX_RE.sub("", filename)
-        name = _RAW_EXT_RE.sub("", name)
-        name = re.sub(r"^[A-Za-z]+_\d+_", "", name, count=1)    # subject prefix
-        name = re.sub(r"^[Vv]\d+_", "", name, count=1)          # visit prefix
-        name = re.split(r"_O[DS](?:_|$)", name, maxsplit=1, flags=re.I)[0]  # everything after the optics marker
+    def _condition(filename):
+        clean = _FILENAME_SUFFIX_RE.sub("", filename)
+        clean = _RAW_EXT_RE.sub("", clean)
+        clean = re.sub(r"^[A-Za-z]+_\d+_", "", clean, count=1)  # subject prefix
+        clean = re.sub(r"^[Vv]\d+_", "", clean, count=1)        # visit prefix
+        clean = re.split(r"_O[DS](?:_|$)", clean, maxsplit=1, flags=re.I)[0]  # cut at the optics marker
 
-        previous = None
-        while previous != name:
-            previous = name
-            name = re.sub(r"_(?:correct(?:ed)?|[Vv]\d+)$", "", name, flags=re.I)
+        prev = None
+        while prev != clean:
+            prev = clean
+            clean = re.sub(r"_(?:correct(?:ed)?|[Vv]\d+)$", "", clean, flags=re.I)
 
-        tokens = [t for t in name.split("_") if t]
+        tokens = [t for t in clean.split("_") if t]
         if not tokens:
-            logger.warning(f"No condition in {filename!r}; using {_UNKNOWN!r}")
+            logger.warning(f"Could not extract Condition from {filename!r}; using {_UNKNOWN!r}")
             return _UNKNOWN
-        return "_".join(StatisticsCalculator._normalize_condition_token(t) for t in tokens)
+        return "_".join(StatisticsCalculator._normalize_token(t) for t in tokens)
 
     @staticmethod
-    def _normalize_condition_token(token: str) -> str:
-        if re.fullmatch(r"(?:DT|ST)\d*", token, re.I):
-            return token.upper()
-        return token[:1].upper() + token[1:].lower()
+    def _normalize_token(tok):
+        if re.fullmatch(r"(?:DT|ST)\d*", tok, re.I):
+            return tok.upper()
+        return tok[:1].upper() + tok[1:].lower()
