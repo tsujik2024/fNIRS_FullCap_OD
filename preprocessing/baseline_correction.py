@@ -1,17 +1,4 @@
-"""Baseline subtraction for fNIRS data.
-
-baseline_subtraction() picks the window from, in order: a BaselineStart /
-BaselineEnd marker pair, the span between the first two markers, recording
-start to a lone marker, or the first 20 s. A baseline_df overrides all of that.
-The level is a 10% trimmed mean so motion spikes in the window don't skew it.
-
-find_baseline_window() is the stricter S1 -> W1 resolver used by the full-cap
-pipeline (OD referencing and the concentration-stage baseline both call it, so
-they can't drift apart).
-"""
-
 import logging
-
 import numpy as np
 import pandas as pd
 from scipy.stats import trim_mean
